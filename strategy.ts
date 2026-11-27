@@ -68,7 +68,13 @@ const TAKE_PROFIT_BPS = 1_000n;
 const STOP_LOSS_BPS = 3_000n;
 /** Hold no longer than this many slots: the drift is the dominant cost of patience. */
 const MAX_HOLD_SLOTS = 150;
-/** Slippage allowed on an exit that has to happen (stop, timeout, end of patience). */
+/**
+ * Past the hold limit the bot first asks to leave at no slippage at all, which fills only when the
+ * two latency slots do not go against it and costs nothing when it is refused. Only after this many
+ * further slots does it take whatever the market gives.
+ */
+const PATIENCE_SLOTS = 150;
+/** Slippage allowed on an exit that has to happen (stop, end of patience). */
 const EXIT_SLIPPAGE_BPS = 800;
 /** Slippage allowed on a catch-up entry, which has to fill to keep the coin count on pace. */
 const CATCHUP_SLIPPAGE_BPS = 150;
@@ -79,9 +85,9 @@ const CATCHUP_SLIPPAGE_BPS = 150;
  * rises (the drag grows with n, the spread only with sqrt(n)). 24 is the guardrail's 20 plus headroom.
  */
 const ENTRIES_PER_HOUR = 5;
-const MAX_ENTRIES = 28;
+const MAX_ENTRIES = 24;
 /** Counted round trips the guardrail asks for, with headroom over the 20 required. */
-const TRIP_TARGET = 24;
+const TRIP_TARGET = 22;
 /** Round trips the bot wants on the books by hour h: behind this, the looser tiers open. */
 const paceTarget = (hour: number): number => Math.min(TRIP_TARGET, 3 + 4 * hour);
 
@@ -290,13 +296,13 @@ export class Scalper implements Strategy {
       const proceeds = sellProceeds(h.tokens, coin.reserves, this.feeBps);
       const target = h.cost + (h.cost * TAKE_PROFIT_BPS) / BPS + 2n * this.txFee;
       const floor = h.cost - (h.cost * STOP_LOSS_BPS) / BPS;
-      const aged = this.slot - h.openedSlot >= MAX_HOLD_SLOTS;
-      if (proceeds >= target) {
+      const open = this.slot - h.openedSlot;
+      if (proceeds >= target || (open >= MAX_HOLD_SLOTS && open < MAX_HOLD_SLOTS + PATIENCE_SLOTS && !coin.complete)) {
         // A free limit order: it fills at or above the price just checked, or not at all.
         orders.push({ side: 'sell', client_id: this.id(), mint: h.mint, token_amount: h.tokens.toString(), max_slippage_bps: 0 });
       } else if (coin.complete) {
         continue; // the harness closes a completed curve itself; an order on it is rejected
-      } else if (proceeds <= floor || aged) {
+      } else if (proceeds <= floor || open >= MAX_HOLD_SLOTS + PATIENCE_SLOTS) {
         orders.push({ side: 'sell', client_id: this.id(), mint: h.mint, token_amount: h.tokens.toString(), max_slippage_bps: EXIT_SLIPPAGE_BPS });
       }
       if (orders.length >= this.maxOrders) return;
