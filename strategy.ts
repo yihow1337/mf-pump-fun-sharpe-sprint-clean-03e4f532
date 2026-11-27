@@ -30,9 +30,9 @@ import { BPS } from './protocol.ts';
 /** Smallest buy that makes a round trip count toward the 20-coin guardrail (0.01 SOL), plus margin. */
 const MIN_BUY_LAMPORTS = 10_400_000n;
 /** Largest buy, whatever the curve could take: the footprint stays a rounding error of the capital. */
-const MAX_BUY_LAMPORTS = 150_000_000n;
+const MAX_BUY_LAMPORTS = 55_000_000n;
 /** Buy this share (bps) of the curve's real quote reserve; the harness rejects anything over 100. */
-const SIZE_BPS = 80n;
+const SIZE_BPS = 60n;
 /** A curve needs this much real quote reserve before MIN_BUY_LAMPORTS fits under the size cap. */
 const MIN_RESERVE_LAMPORTS = (MIN_BUY_LAMPORTS * BPS) / SIZE_BPS;
 
@@ -42,6 +42,8 @@ const WINDOW_SLOTS = 150;
 const MIN_TRADERS = 4;
 /** Never buy into a spike: the dev sample's worst entries are the ones chasing a run-up. */
 const MAX_RUNUP_BPS = 200n;
+/** How long after a curve first clears its tier the bot will still take it. */
+const FRESH_SLOTS = 600;
 
 /**
  * Entry tiers, strictest first. A mature, seasoned curve is far the better entry: on the dev sample
@@ -103,6 +105,8 @@ interface Coin {
   recent: Trade[];
   /** The bot has opened a position on it: one round trip per coin, so the coin count grows fastest. */
   used: boolean;
+  /** Slot the coin first cleared the strictest tier; a stale candidate is one already in decay. */
+  qualifiedSlot: number;
 }
 
 interface Held {
@@ -237,6 +241,7 @@ export class Scalper implements Strategy {
           complete: false,
           recent: [],
           used: false,
+          qualifiedSlot: -1,
         });
       } else if (e.event === 'TradeEvent') {
         const coin = this.coins.get(e.mint);
@@ -360,9 +365,14 @@ export class Scalper implements Strategy {
     const users = new Set<string>();
     for (const t of coin.recent) users.add(t.user);
     const age = coin.reservesSlot - coin.createdSlot;
-    for (let tier = 0; tier < open && tier < TIERS.length; tier++) {
+    for (let tier = 0; tier < TIERS.length; tier++) {
       const t = TIERS[tier]!;
-      if (coin.reserves.rq >= t.minReserve && age >= t.minAgeSlots && users.size >= t.minTraders) return tier;
+      if (coin.reserves.rq < t.minReserve || age < t.minAgeSlots || users.size < t.minTraders) continue;
+      if (coin.qualifiedSlot < 0) coin.qualifiedSlot = coin.reservesSlot;
+      // A candidate is only worth taking while it is fresh: the measured entry was the first moment
+      // a curve cleared the filter, and the same curve hours later is a coin already in decay.
+      if (tier >= open || coin.reservesSlot - coin.qualifiedSlot > FRESH_SLOTS) return -1;
+      return tier;
     }
     return -1;
   }
