@@ -40,28 +40,48 @@ const MIN_RESERVE_LAMPORTS = (MIN_BUY_LAMPORTS * BPS) / SIZE_BPS;
 const WINDOW_SLOTS = 150;
 /** Distinct wallets that must have traded the coin inside the window. */
 const MIN_TRADERS = 4;
-/** A mild pullback is the least bad entry on the dev sample: between these, in bps, over the window. */
-const DIP_MIN_BPS = 100n;
-const DIP_MAX_BPS = 1_500n;
+/** Never buy into a spike: the dev sample's worst entries are the ones chasing a run-up. */
+const MAX_RUNUP_BPS = 200n;
+
+/**
+ * Entry tiers, strictest first. A mature, seasoned curve is far the better entry: on the dev sample
+ * the mean round trip under this policy is -2.0% on `rq >= 8 SOL, age >= 600 slots` against -4.1%
+ * with no maturity filter at all, which is most of the difference between a coin flip and a certain
+ * loss. But only 23-33 such coins appear in a 6-hour window and the guardrail needs 20, so each
+ * looser tier opens only once the bot is behind the pace it must keep.
+ */
+const TIERS: { minReserve: bigint; minAgeSlots: number; minTraders: number }[] = [
+  { minReserve: 8_000_000_000n, minAgeSlots: 600, minTraders: MIN_TRADERS },
+  { minReserve: 4_000_000_000n, minAgeSlots: 300, minTraders: 3 },
+  { minReserve: 1_500_000_000n, minAgeSlots: 0, minTraders: 2 },
+];
 
 /** Take profit once closing the position clears its cost by this much, net of every fee. */
-const TAKE_PROFIT_BPS = 1_200n;
-/** Give up once closing it would return this much less than its cost. */
-const STOP_LOSS_BPS = 1_200n;
+const TAKE_PROFIT_BPS = 1_000n;
+/**
+ * Give up once closing it would return this much less than its cost. Wide on purpose: a tight stop
+ * on a curve this volatile just pays the fee to lock in noise, and the hold limit below is the real
+ * risk control.
+ */
+const STOP_LOSS_BPS = 3_000n;
 /** Hold no longer than this many slots: the drift is the dominant cost of patience. */
-const MAX_HOLD_SLOTS = 400;
+const MAX_HOLD_SLOTS = 150;
 /** Slippage allowed on an exit that has to happen (stop, timeout, end of patience). */
 const EXIT_SLIPPAGE_BPS = 800;
 /** Slippage allowed on a catch-up entry, which has to fill to keep the coin count on pace. */
 const CATCHUP_SLIPPAGE_BPS = 150;
 
-/** New positions opened per elapsed hour, and over the whole run. */
-const ENTRIES_PER_HOUR = 6;
-const MAX_ENTRIES = 34;
+/**
+ * New positions opened per elapsed hour, and over the whole run. Few trips on purpose: the expected
+ * PnL of a trip is negative, so the chance that their sum comes out above water falls as their count
+ * rises (the drag grows with n, the spread only with sqrt(n)). 24 is the guardrail's 20 plus headroom.
+ */
+const ENTRIES_PER_HOUR = 5;
+const MAX_ENTRIES = 28;
 /** Counted round trips the guardrail asks for, with headroom over the 20 required. */
 const TRIP_TARGET = 24;
-/** Round trips the bot wants on the books by hour h: behind this, it switches to catch-up. */
-const paceTarget = (hour: number): number => Math.min(TRIP_TARGET, 4 + 4 * hour);
+/** Round trips the bot wants on the books by hour h: behind this, the looser tiers open. */
+const paceTarget = (hour: number): number => Math.min(TRIP_TARGET, 3 + 4 * hour);
 
 const SECONDS_PER_HOUR = 3600;
 
@@ -286,13 +306,17 @@ export class Scalper implements Strategy {
     let room = this.maxOpen - open;
     if (room <= 0 || this.entries >= MAX_ENTRIES || orders.length >= this.maxOrders) return;
     if (this.entriesThisHour >= ENTRIES_PER_HOUR) return;
-    const behind = this.countedTrips + open < paceTarget(this.hour);
+    // How far behind the pace decides how many tiers are open and whether a fill is worth paying
+    // slippage for: the 20-coin guardrail is binary, so falling short of it costs more than a fee.
+    const shortfall = paceTarget(this.hour) - (this.countedTrips + open);
+    const tiers = shortfall >= 4 ? TIERS.length : shortfall >= 1 ? 2 : 1;
     for (const coin of touched) {
       if (room <= 0 || orders.length >= this.maxOrders) break;
       if (coin.used || coin.complete || this.held.has(coin.mint)) continue;
+      const tier = this.tierOf(coin, tiers);
+      if (tier < 0) continue;
       const size = this.buySize(coin);
       if (size === 0n) continue;
-      if (!this.signal(coin, behind)) continue;
       if (this.cash < size + 4n * this.txFee) continue;
       const id = this.id();
       orders.push({
@@ -300,7 +324,8 @@ export class Scalper implements Strategy {
         client_id: id,
         mint: coin.mint,
         quote_lamports: size.toString(),
-        max_slippage_bps: behind ? CATCHUP_SLIPPAGE_BPS : 0,
+        // Tier 0 can afford to wait for a free limit fill; a catch-up entry has to land.
+        max_slippage_bps: tier === 0 ? 0 : CATCHUP_SLIPPAGE_BPS,
       });
       this.pendingBuys.set(id, coin.mint);
       coin.used = true;
@@ -323,19 +348,23 @@ export class Scalper implements Strategy {
     return size;
   }
 
-  /** The entry signal: an active coin on a mild pullback. Catch-up mode takes any active coin. */
-  private signal(coin: Coin, behind: boolean): boolean {
+  /** The strictest open tier the coin qualifies for, or -1 when none of them takes it. */
+  private tierOf(coin: Coin, open: number): number {
     const n = coin.recent.length;
-    if (n < 3) return false;
-    const users = new Set<string>();
-    for (const t of coin.recent) users.add(t.user);
-    if (users.size < (behind ? 2 : MIN_TRADERS)) return false;
-    if (behind) return true;
+    if (n < 2) return -1;
     const first = coin.recent[0]!.price;
     const last = coin.recent[n - 1]!.price;
-    if (first <= 0n || last <= 0n) return false;
-    const changeBps = ((last - first) * BPS) / first;
-    return changeBps <= -DIP_MIN_BPS && changeBps >= -DIP_MAX_BPS;
+    if (first <= 0n || last <= 0n) return -1;
+    // Never chase: a run-up inside the window is the dev sample's worst entry.
+    if (((last - first) * BPS) / first > MAX_RUNUP_BPS) return -1;
+    const users = new Set<string>();
+    for (const t of coin.recent) users.add(t.user);
+    const age = coin.reservesSlot - coin.createdSlot;
+    for (let tier = 0; tier < open && tier < TIERS.length; tier++) {
+      const t = TIERS[tier]!;
+      if (coin.reserves.rq >= t.minReserve && age >= t.minAgeSlots && users.size >= t.minTraders) return tier;
+    }
+    return -1;
   }
 
   private id(): string {
