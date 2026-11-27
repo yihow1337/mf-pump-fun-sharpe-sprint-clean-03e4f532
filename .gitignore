@@ -1,0 +1,5 @@
+# Nothing built or installed: the bot runs from source on Node 22 with no dependencies.
+node_modules/
+*.log
+*.tgz
+.DS_Store
